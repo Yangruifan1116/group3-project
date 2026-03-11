@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>胡焕庸线：手势交互微课 (终极修复版)</title>
+    <!-- 引入 D3.js (地图) -->
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+
+    <style>
+        /* --- 1. 基础布局 --- */
+        body {
+            margin: 0;
+            background-color: #000;
+            color: white;
+            font-family: 'Segoe UI', sans-serif;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        #stage {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            background: radial-gradient(circle at center, #1e2a38 0%, #000 100%);
+            overflow: hidden;
+        }
+
+        /* --- 2. 摄像头画面 --- */
+        #webcam-container {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            width: 160px;
+            height: 120px;
+            border: 2px solid #555;
+            border-radius: 8px;
+            z-index: 999;
+            overflow: hidden;
+            transform: scaleX(-1); /* 镜像翻转 */
+            background: #000;
+        }
+        video#webcam { width: 100%; height: 100%; object-fit: cover; }
+
+        /* 状态指示灯 (红/绿) */
+        #ai-indicator {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background-color: red; /* 默认红色：未就绪 */
+            z-index: 1000;
+            box-shadow: 0 0 5px red;
+        }
+        #ai-indicator.ready {
+            background-color: #00ff00; /* 绿色：就绪 */
+            box-shadow: 0 0 5px #00ff00;
+        }
+
+        /* --- 3. 图层定义 --- */
+        .layer {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none;
+            transition: all 1s ease;
+        }
+
+        /* 矢量地图层 */
+        #map-svg { z-index: 10; }
+        .province-border { fill: rgba(255, 255, 255, 0.05); stroke: rgba(255, 255, 255, 0.15); stroke-width: 1px; }
+        .hu-line {
+            fill: none; stroke: #ff3366; stroke-width: 3px;
+            stroke-dasharray: 2000; stroke-dashoffset: 2000; /* 初始隐藏 */
+            filter: drop-shadow(0 0 8px #ff3366);
+            transition: stroke-dashoffset 2.5s ease-out;
+        }
+
+        /* 3D地形图层 */
+        #layer-terrain {
+            z-index: 5;
+            object-fit: cover;
+            opacity: 0;
+            transform: scale(0.9);
+            transition: opacity 1s, transform 2s;
+        }
+        #layer-terrain.active { opacity: 1; transform: scale(1); }
+
+        /* --- 4. 核心：幕布与视频容器 --- */
+        #video-curtain-wrapper {
+            position: absolute;
+            top: 0; left: 0;
+            width: 0%; /* 初始宽度为0 */
+            height: 100%;
+            background: #000;
+            z-index: 20;
+            overflow: hidden;
+            transition: width 1.5s cubic-bezier(0.25, 1, 0.5, 1);
+            border-right: 2px solid #00d2ff;
+        }
+        #video-curtain-wrapper.open { width: 100%; border-right: none; }
+
+        /* 视频本体 */
+        #layer-video {
+            width: 100vw; height: 100vh;
+            object-fit: cover;
+            mix-blend-mode: screen;
+            transition: all 1.5s ease;
+        }
+
+        /* 视频缩小的样式 (角落播放) */
+        #layer-video.minimized {
+            width: 300px; height: 200px;
+            transform: translate(calc(100vw - 320px), calc(100vh - 220px));
+            border-radius: 10px;
+            border: 2px solid rgba(255,255,255,0.3);
+        }
+
+                /* 400mm 降水线图片 - 修复版 */
+        #layer-400mm {
+            position: absolute; /* 确保定位属性存在 */
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 30; /* 关键修改：从 18 改为 30，确保比幕布(20)高 */
+            object-fit: contain;
+            opacity: 0;
+            transform: scale(0.8);
+            transition: all 1s ease;
+        }
+        #layer-400mm.active { opacity: 1; transform: scale(1); }
+
+        /* --- 5. UI 提示 --- */
+        #ui-status {
+            position: absolute;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 15px 30px;
+            border-radius: 30px;
+            font-size: 18px;
+            text-align: center;
+            border: 1px solid #444;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- 摄像头画面 -->
+    <div id="webcam-container">
+        <!-- 状态指示灯 -->
+        <div id="ai-indicator"></div>
+        <video id="webcam" autoplay playsinline></video>
+    </div>
+
+    <div id="stage">
+        <!-- 1. 矢量地图 -->
+        <svg id="map-svg" class="layer"></svg>
+
+        <!-- 2. 地形图 -->
+        <img id="layer-terrain" class="layer" src="3d_terrain.png" alt="地形">
+
+        <!-- 3. 幕布容器 (包含视频) -->
+        <div id="video-curtain-wrapper">
+            <video id="layer-video" src="precipitation.mp4" loop muted></video>
+        </div>
+
+        <!-- 4. 400mm 降水线图片 -->
+        <img id="layer-400mm" class="layer" src="400mm_line.jpg" alt="400mm线">
+    </div>
+
+    <div id="ui-status">⏳ 正在下载 AI 模型 (约10MB)...</div>
+
+    <script type="module">
+        import { FilesetResolver, GestureRecognizer } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/+esm";
+
+        // --- 核心变量 ---
+        const uiStatus = document.getElementById('ui-status');
+        const aiIndicator = document.getElementById('ai-indicator');
+
+        let gestureRecognizer = null; // 关键：初始化为 null
+        let runningMode = "VIDEO";
+        let lastVideoTime = -1;
+
+        let currentScene = 0;
+        let isTransitioning = false;
+
+        // --- 1. 启动流程 ---
+        // 只有当 AI 加载完毕，才去开启摄像头
+        async function startApp() {
+            try {
+                // 1. 加载视觉任务文件
+                const vision = await FilesetResolver.forVisionTasks(
+                    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+                );
+
+                // 2. 创建识别器
+                gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
+                        delegate: "GPU"
+                    },
+                    runningMode: runningMode
+                });
+
+                // 3. AI 加载完毕，开启摄像头
+                uiStatus.innerHTML = "✅ AI就绪！正在开启摄像头...";
+                aiIndicator.classList.add('ready'); // 变绿
+                enableCam();
+
+            } catch (error) {
+                console.error(error);
+                uiStatus.innerHTML = "❌ AI模型加载失败，请检查网络";
+            }
+        }
+
+        // --- 2. 开启摄像头 ---
+        async function enableCam() {
+            const video = document.getElementById("webcam");
+
+            // 检查浏览器兼容性
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                uiStatus.innerText = "❌ 你的浏览器不支持摄像头";
+                return;
+            }
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: 640, height: 480 } // 限制分辨率提高速度
+                });
+                video.srcObject = stream;
+
+                // 只有当视频真的开始播放了���才启动预测循环
+                video.addEventListener("loadeddata", () => {
+                    uiStatus.innerHTML = "👆 伸手！食指指向屏幕 (Scene 1)";
+                    predictWebcam();
+                });
+
+            } catch (err) {
+                uiStatus.innerText = "❌ 无法访问摄像头，请允许权限";
+                console.error(err);
+            }
+        }
+
+        // --- 3. 实时预测循环 (加强版) ---
+        async function predictWebcam() {
+            const video = document.getElementById("webcam");
+
+            // 关键检查：如果 AI 还没好，或者视频还没准备好，直接跳过这一帧，不准报错
+            if (!gestureRecognizer || !video.videoWidth) {
+                window.requestAnimationFrame(predictWebcam);
+                return;
+            }
+
+            if (runningMode === "IMAGE") {
+                runningMode = "VIDEO";
+                await gestureRecognizer.setOptions({ runningMode: "VIDEO" });
+            }
+
+            let startTimeMs = performance.now();
+
+            if (lastVideoTime !== video.currentTime) {
+                lastVideoTime = video.currentTime;
+
+                // 真正的识别动作
+                try {
+                    const results = gestureRecognizer.recognizeForVideo(video, startTimeMs);
+
+                    // 安全地读取结果
+                    if (results && results.gestures.length > 0) {
+                        // 既然 gestures 有长度，就一定有第一个元素，放心读取
+                        const firstGesture = results.gestures[0][0];
+
+                        // 显示识别结果在控制台，方便调试
+                        // console.log("识别到:", firstGesture.categoryName, "置信度:", firstGesture.score);
+
+                        // 只有置信度大于 0.5 (50%) 才认为是有效手势，防止误触
+                        if (firstGesture.score > 0.5) {
+                            handleGesture(firstGesture.categoryName);
+                        }
+                    }
+                } catch (e) {
+                    console.warn("AI 识别偶尔出错，忽略这一帧", e);
+                }
+            }
+            window.requestAnimationFrame(predictWebcam);
+        }
+
+        // --- 4. 手势逻辑 ---
+        function handleGesture(gesture) {
+            if (isTransitioning) return;
+
+            // 场景 1: 食指指点 (Pointing_Up) -> 划线
+            if (currentScene === 0 && gesture === "Pointing_Up") {
+                triggerScene1();
+            }
+            // 场景 2: 张开手掌 (Open_Palm) -> 推幕布
+            else if (currentScene === 1 && gesture === "Open_Palm") {
+                triggerScene2();
+            }
+            // 场景 3: 耶(Victory) / 拳头(Closed_Fist) / 赞(Thumb_Up) -> 地形图
+            else if (currentScene === 2 && (gesture === "Victory" || gesture === "Closed_Fist" || gesture === "Thumb_Up")) {
+                triggerScene3();
+            }
+        }
+
+        // --- 5. 场景动画函数 ---
+        function triggerScene1() {
+            isTransitioning = true;
+            currentScene = 1;
+            uiStatus.innerHTML = "👆 已识别：划线<br>正在绘制胡焕庸线...";
+            document.getElementById('hu-line').style.strokeDashoffset = '0';
+            setTimeout(() => {
+                isTransitioning = false;
+                uiStatus.innerHTML = "✋ 下一步：请做出【推掌】手势<br>推动季风与降水";
+            }, 2500);
+        }
+
+        function triggerScene2() {
+            isTransitioning = true;
+            currentScene = 2;
+            uiStatus.innerHTML = "✋ 已��别：推动幕布<br>季风带来降水...";
+
+            const curtain = document.getElementById('video-curtain-wrapper');
+            const video = document.getElementById('layer-video');
+            const img400 = document.getElementById('layer-400mm');
+
+            curtain.classList.add('open');
+            video.play();
+
+            setTimeout(() => {
+                uiStatus.innerHTML = "🎥 演变展示中...";
+                video.classList.add('minimized');
+                img400.classList.add('active');
+                uiStatus.innerHTML = "✌️ 下一步：请做出【剪刀手/点赞】<br>托起地形";
+                isTransitioning = false;
+            }, 4000);
+        }
+
+        function triggerScene3() {
+            isTransitioning = true;
+            currentScene = 3;
+            uiStatus.innerHTML = "⛰️ 已识别：托举地形<br>地形决定命运";
+            document.getElementById('layer-400mm').style.opacity = '0';
+            document.getElementById('video-curtain-wrapper').style.opacity = '0';
+            document.getElementById('layer-terrain').classList.add('active');
+            setTimeout(() => {
+                isTransitioning = false;
+                uiStatus.innerHTML = "🎉 微课演示结束！<br>刷新页面可重来";
+            }, 2000);
+        }
+
+        // --- 6. D3 地图初始化 ---
+        async function initMap() {
+            try {
+                const data = await d3.json("china.json");
+                const width = window.innerWidth;
+                const height = window.innerHeight;
+
+                const projection = d3.geoMercator()
+                    .center([105, 38])
+                    .scale(height * 0.85)
+                    .translate([width / 2, height / 2]);
+
+                const path = d3.geoPath().projection(projection);
+                const svg = d3.select("#map-svg");
+
+                svg.append("g").selectAll("path")
+                    .data(data.features).enter().append("path")
+                    .attr("d", path).attr("class", "province-border");
+
+                const p1 = projection([127.5, 50.2]);
+                const p2 = projection([98.5, 25.0]);
+                svg.append("line")
+                    .attr("id", "hu-line")
+                    .attr("class", "hu-line")
+                    .attr("x1", p1[0]).attr("y1", p1[1])
+                    .attr("x2", p2[0]).attr("y2", p2[1]);
+
+            } catch (e) {
+                console.error(e);
+                uiStatus.innerText = "❌ 地图加载失败，请确保使用 Live Server";
+            }
+        }
+
+        // 启动程序
+        initMap();
+        startApp(); // 开始加载 AI
+    </script>
+</body>
+</html>
